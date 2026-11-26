@@ -1,0 +1,17 @@
+[package]
+name = "nexus-plugin-common"
+version.workspace = true
+edition.workspace = true
+
+[features]
+# A stand-in host that drives a plugin through its C ABI, for tests.
+testing = []
+
+[dependencies]
+nexus-plugin-api.workspace = true
+serde.workspace = true
+serde_yaml_ng.workspace = true
+
+[dev-dependencies]
+# Itself, so its own tests have the harness.
+nexus-plugin-common = { path = ".", features = ["testing"] }
