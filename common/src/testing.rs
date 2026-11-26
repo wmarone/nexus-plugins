@@ -8,7 +8,8 @@ use std::ptr;
 use nexus_plugin_api as api;
 use nexus_plugin_api::{ElementType, PluginVTable, Status, Str, TouchPhase};
 
-use crate::{Plugin, vtable};
+use crate::ffi::{series_desc, values};
+use crate::{Plugin, SeriesDesc, Source, source_vtable, vtable};
 
 /// Text the plugin asked the host to draw.
 #[derive(Debug, Clone, PartialEq)]
@@ -83,13 +84,94 @@ impl Picture {
     }
 }
 
-/// One instance of `P`. Dropping it calls `shutdown`.
-pub struct Harness<P: Plugin> {
+/// An instance and the host services it was given. Dropping it calls
+/// `shutdown`.
+struct Running {
     table: PluginVTable,
     instance: *mut api::Instance,
     state: *mut HostState,
     // Boxed so the pointer given to `init` stays valid.
     _host: Box<api::Host>,
+}
+
+impl Running {
+    /// `init` an instance of the plugin `name`.
+    fn new(table: PluginVTable, name: &'static str) -> Self {
+        let state = Box::into_raw(Box::<HostState>::default());
+        let host = Box::new(api::Host {
+            interface_version: api::INTERFACE_VERSION,
+            context: state.cast::<c_void>().cast(),
+            request_render,
+            draw_text,
+        });
+        let mut instance = ptr::null_mut();
+        let name = Str {
+            ptr: name.as_ptr(),
+            len: name.len(),
+        };
+        // SAFETY: all pointers are live, and `host` outlives the instance.
+        call(|e| unsafe { table.init.expect("init")(name, &*host, &mut instance, e) })
+            .expect("init failed");
+        Running {
+            table,
+            instance,
+            state,
+            _host: host,
+        }
+    }
+
+    fn set_config(&mut self, config: &api::InstanceConfig) -> Result<(), String> {
+        let f = self.table.set_config.expect("set_config");
+        // SAFETY: the instance is live and `config` outlives the call.
+        call(|e| unsafe { f(self.instance, config, e) })
+    }
+
+    fn start(&mut self) -> Result<(), String> {
+        let f = self.table.start.expect("start");
+        // SAFETY: the instance is live.
+        call(|e| unsafe { f(self.instance, e) })
+    }
+}
+
+impl Drop for Running {
+    fn drop(&mut self) {
+        // SAFETY: the last call for the instance; the host state is freed
+        // only after `shutdown` has returned.
+        unsafe {
+            self.table.shutdown.expect("shutdown")(self.instance);
+            drop(Box::from_raw(self.state));
+        }
+    }
+}
+
+fn config<'a>(
+    yaml: &'a str,
+    (width, height): (u32, u32),
+    update_interval_ms: u32,
+    series: &'a [api::SeriesInfo],
+) -> api::InstanceConfig {
+    api::InstanceConfig {
+        yaml: Str {
+            ptr: yaml.as_ptr(),
+            len: yaml.len(),
+        },
+        base_dir: Str {
+            ptr: b".".as_ptr(),
+            len: 1,
+        },
+        width,
+        height,
+        update_interval_ms,
+        series: api::Slice {
+            ptr: series.as_ptr(),
+            len: series.len(),
+        },
+    }
+}
+
+/// One instance of `P`. Dropping it calls `shutdown`.
+pub struct Harness<P: Plugin> {
+    running: Running,
     width: u32,
     height: u32,
     plugin: PhantomData<P>,
@@ -139,27 +221,8 @@ fn call(f: impl FnOnce(*mut api::ErrorBuffer) -> Status) -> Result<(), String> {
 impl<P: Plugin> Harness<P> {
     /// `init` an instance.
     pub fn new() -> Self {
-        let table = vtable::<P>();
-        let state = Box::into_raw(Box::<HostState>::default());
-        let host = Box::new(api::Host {
-            interface_version: api::INTERFACE_VERSION,
-            context: state.cast::<c_void>().cast(),
-            request_render,
-            draw_text,
-        });
-        let mut instance = ptr::null_mut();
-        let name = Str {
-            ptr: P::NAME.as_ptr(),
-            len: P::NAME.len(),
-        };
-        // SAFETY: all pointers are live, and `host` outlives the instance.
-        call(|e| unsafe { table.init.expect("init")(name, &*host, &mut instance, e) })
-            .expect("init failed");
         Harness {
-            table,
-            instance,
-            state,
-            _host: host,
+            running: Running::new(vtable::<P>(), P::NAME),
             width: 0,
             height: 0,
             plugin: PhantomData,
@@ -183,39 +246,19 @@ impl<P: Plugin> Harness<P> {
         series: &[TestSeries],
     ) -> Result<(), String> {
         let infos: Vec<_> = series.iter().map(TestSeries::info).collect();
-        let config = api::InstanceConfig {
-            yaml: Str {
-                ptr: yaml.as_ptr(),
-                len: yaml.len(),
-            },
-            base_dir: Str {
-                ptr: b".".as_ptr(),
-                len: 1,
-            },
-            width,
-            height,
-            update_interval_ms: 0,
-            series: api::Slice {
-                ptr: infos.as_ptr(),
-                len: infos.len(),
-            },
-        };
         (self.width, self.height) = (width, height);
-        let f = self.table.set_config.expect("set_config");
-        // SAFETY: the instance is live and `config` outlives the call.
-        call(|e| unsafe { f(self.instance, &config, e) })
+        self.running
+            .set_config(&config(yaml, (width, height), 0, &infos))
     }
 
     pub fn start(&mut self) -> Result<(), String> {
-        let f = self.table.start.expect("start");
-        // SAFETY: the instance is live.
-        call(|e| unsafe { f(self.instance, e) })
+        self.running.start()
     }
 
     pub fn touch(&mut self, x: i32, phase: TouchPhase) -> Result<(), String> {
-        let f = self.table.touch.expect("touch");
+        let f = self.running.table.touch.expect("touch");
         // SAFETY: the instance is live.
-        call(|e| unsafe { f(self.instance, api::TouchEvent { x, phase }, e) })
+        call(|e| unsafe { f(self.running.instance, api::TouchEvent { x, phase }, e) })
     }
 
     /// Render, checking that the buffer has the configured size.
@@ -239,9 +282,9 @@ impl<P: Plugin> Harness<P> {
             len: 0,
             next_render_ms: 0,
         };
-        let f = self.table.render.expect("render");
+        let f = self.running.table.render.expect("render");
         // SAFETY: the instance is live; `input` and `out` outlive the call.
-        call(|e| unsafe { f(self.instance, &input, &mut out, e) })?;
+        call(|e| unsafe { f(self.running.instance, &input, &mut out, e) })?;
         assert_eq!(
             out.len,
             self.width as usize * self.height as usize * 4,
@@ -259,7 +302,7 @@ impl<P: Plugin> Harness<P> {
     /// Every `draw_text` request so far.
     pub fn text_calls(&self) -> Vec<TextCall> {
         // SAFETY: `state` lives until drop, and no plugin call is running.
-        unsafe { (*self.state).text.clone() }
+        unsafe { (*self.running.state).text.clone() }
     }
 }
 
@@ -269,13 +312,79 @@ impl<P: Plugin> Default for Harness<P> {
     }
 }
 
-impl<P: Plugin> Drop for Harness<P> {
-    fn drop(&mut self) {
-        // SAFETY: the last call for the instance; the host state is freed
-        // only after `shutdown` has returned.
-        unsafe {
-            self.table.shutdown.expect("shutdown")(self.instance);
-            drop(Box::from_raw(self.state));
+/// One instance of the data source `S`. Dropping it calls `shutdown`.
+pub struct SourceHarness<S: Source> {
+    running: Running,
+    source: PhantomData<S>,
+}
+
+impl<S: Source> SourceHarness<S> {
+    /// `init` an instance.
+    pub fn new() -> Self {
+        SourceHarness {
+            running: Running::new(source_vtable::<S>(), S::NAME),
+            source: PhantomData,
         }
+    }
+
+    pub fn set_config(&mut self, yaml: &str, update_interval_ms: u32) -> Result<(), String> {
+        self.running
+            .set_config(&config(yaml, (0, 0), update_interval_ms, &[]))
+    }
+
+    pub fn series(&mut self) -> Result<Vec<SeriesDesc>, String> {
+        let f = self.running.table.get_series.expect("get_series");
+        let mut list = api::Slice {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        // SAFETY: the instance is live.
+        call(|e| unsafe { f(self.running.instance, &mut list, e) })?;
+        // SAFETY: the list is valid until the next call to the instance.
+        unsafe { slice(list) }
+            .iter()
+            // SAFETY: as above.
+            .map(|info| unsafe { series_desc(info) }.map_err(|e| e.0))
+            .collect()
+    }
+
+    pub fn start(&mut self) -> Result<(), String> {
+        self.running.start()
+    }
+
+    /// Poll, and copy each series' values, oldest first.
+    pub fn poll(&mut self) -> Result<Vec<Vec<f64>>, String> {
+        let f = self.running.table.poll.expect("poll");
+        let mut list = api::Slice {
+            ptr: ptr::null(),
+            len: 0,
+        };
+        // SAFETY: the instance is live.
+        call(|e| unsafe { f(self.running.instance, &mut list, e) })?;
+        // SAFETY: the data is valid until the next call to the instance.
+        unsafe { slice(list) }
+            .iter()
+            .map(|series| {
+                // SAFETY: as above.
+                let v = unsafe { values(series) }.map_err(|e| e.0)?;
+                Ok((0..v.len()).rev().filter_map(|age| v.newest(age)).collect())
+            })
+            .collect()
+    }
+}
+
+impl<S: Source> Default for SourceHarness<S> {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+/// # Safety
+/// A non-empty `list` must be valid for reads for `'a`.
+unsafe fn slice<'a, T>(list: api::Slice<T>) -> &'a [T] {
+    match list.len {
+        0 => &[],
+        // SAFETY: guaranteed by the caller.
+        n => unsafe { std::slice::from_raw_parts(list.ptr, n) },
     }
 }

@@ -1,6 +1,6 @@
-//! The `extern "C"` functions behind a [`Plugin`]'s vtable. Every one that
-//! runs plugin code catches panics, since a panic crossing the boundary would
-//! abort the host.
+//! The `extern "C"` functions behind the vtable of a [`Plugin`] or a
+//! [`Source`]. Every one that runs plugin code catches panics, since a panic
+//! crossing the boundary would abort the host.
 
 use std::any::Any;
 use std::ffi::c_void;
@@ -11,7 +11,9 @@ use std::{ptr, slice};
 use nexus_plugin_api as api;
 use nexus_plugin_api::{ElementType, PluginKind, PluginVTable, Status, Str};
 
-use crate::{Error, HostHandle, InstanceConfig, Plugin, Result, SeriesDesc, Values};
+use crate::{
+    Error, HostHandle, InstanceConfig, Plugin, Result, SeriesDesc, SeriesSpec, Source, Values,
+};
 
 /// A borrowed view of static text.
 pub const fn str_ref(s: &'static str) -> Str {
@@ -73,21 +75,7 @@ unsafe extern "C" fn set_config<P: Plugin>(
     unsafe {
         guard(error, || {
             let plugin = plugin::<P>(instance)?;
-            let raw = config
-                .as_ref()
-                .ok_or_else(|| Error::new("set_config: null config"))?;
-            let series = array(raw.series.ptr, raw.series.len)?
-                .iter()
-                .map(|info| series_desc(info))
-                .collect::<Result<Vec<_>>>()?;
-            plugin.set_config(&InstanceConfig {
-                yaml: text(raw.yaml)?,
-                base_dir: PathBuf::from(text(raw.base_dir)?),
-                width: raw.width,
-                height: raw.height,
-                update_interval_ms: raw.update_interval_ms,
-                series,
-            })
+            plugin.set_config(&instance_config(config)?)
         })
     }
 }
@@ -101,13 +89,8 @@ unsafe extern "C" fn start<P: Plugin>(
 }
 
 unsafe extern "C" fn shutdown<P: Plugin>(instance: *mut api::Instance) {
-    if instance.is_null() {
-        return;
-    }
     // SAFETY: `instance` came from `init`, and this is the last call for it.
-    let boxed = unsafe { Box::from_raw(instance.cast::<P>()) };
-    // There is no way to report a failure from here.
-    let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
+    unsafe { destroy::<P>(instance) }
 }
 
 unsafe extern "C" fn touch<P: Plugin>(
@@ -150,7 +133,239 @@ unsafe extern "C" fn render<P: Plugin>(
     }
 }
 
+// ------------------------------------------------------------------ data sources
+
+/// The function table for the data source `S`.
+pub const fn source_vtable<S: Source>() -> PluginVTable {
+    PluginVTable {
+        get_config: Some(source_get_config::<S>),
+        init: Some(source_init::<S>),
+        set_config: Some(source_set_config::<S>),
+        get_series: Some(get_series::<S>),
+        start: Some(source_start::<S>),
+        shutdown: Some(source_shutdown::<S>),
+        poll: Some(poll::<S>),
+        touch: None,
+        render: None,
+    }
+}
+
+/// A source and what it has handed to the host, which must outlive the call
+/// that returned it.
+struct SourceInstance<S> {
+    source: S,
+    /// The strings `infos` points to. Not changed once `infos` is built.
+    specs: Vec<SeriesSpec>,
+    infos: Vec<api::SeriesInfo>,
+    list: Vec<api::Series>,
+}
+
+unsafe extern "C" fn source_get_config<S: Source>(_name: Str) -> Str {
+    str_ref(S::DEFAULT_CONFIG)
+}
+
+unsafe extern "C" fn source_init<S: Source>(
+    _name: Str,
+    host: *const api::Host,
+    instance: *mut *mut api::Instance,
+    error: *mut api::ErrorBuffer,
+) -> Status {
+    // SAFETY: as for `init`.
+    unsafe {
+        guard(error, || {
+            if host.is_null() || instance.is_null() {
+                return Err(Error::new("init: null argument"));
+            }
+            let created = SourceInstance {
+                source: S::init(HostHandle::new(*host))?,
+                specs: Vec::new(),
+                infos: Vec::new(),
+                list: Vec::new(),
+            };
+            *instance = Box::into_raw(Box::new(created)).cast();
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn source_set_config<S: Source>(
+    instance: *mut api::Instance,
+    config: *const api::InstanceConfig,
+    error: *mut api::ErrorBuffer,
+) -> Status {
+    // SAFETY: as for `set_config`.
+    unsafe {
+        guard(error, || {
+            let this = plugin::<SourceInstance<S>>(instance)?;
+            this.source.set_config(&instance_config(config)?)
+        })
+    }
+}
+
+unsafe extern "C" fn get_series<S: Source>(
+    instance: *mut api::Instance,
+    series: *mut api::Slice<api::SeriesInfo>,
+    error: *mut api::ErrorBuffer,
+) -> Status {
+    // SAFETY: as for `set_config`.
+    unsafe {
+        guard(error, || {
+            let this = plugin::<SourceInstance<S>>(instance)?;
+            if series.is_null() {
+                return Err(Error::new("get_series: null output"));
+            }
+            this.specs = this.source.series();
+            this.infos = this.specs.iter().map(series_info).collect::<Result<_>>()?;
+            *series = api::Slice {
+                ptr: this.infos.as_ptr(),
+                len: this.infos.len(),
+            };
+            Ok(())
+        })
+    }
+}
+
+unsafe extern "C" fn source_start<S: Source>(
+    instance: *mut api::Instance,
+    error: *mut api::ErrorBuffer,
+) -> Status {
+    // SAFETY: as for `set_config`.
+    unsafe {
+        guard(error, || {
+            plugin::<SourceInstance<S>>(instance)?.source.start()
+        })
+    }
+}
+
+unsafe extern "C" fn source_shutdown<S: Source>(instance: *mut api::Instance) {
+    // SAFETY: `instance` came from `source_init`, and this is its last call.
+    unsafe { destroy::<SourceInstance<S>>(instance) }
+}
+
+unsafe extern "C" fn poll<S: Source>(
+    instance: *mut api::Instance,
+    series: *mut api::Slice<api::Series>,
+    error: *mut api::ErrorBuffer,
+) -> Status {
+    // SAFETY: as for `set_config`.
+    unsafe {
+        guard(error, || {
+            let this = plugin::<SourceInstance<S>>(instance)?;
+            if series.is_null() {
+                return Err(Error::new("poll: null output"));
+            }
+            let values = this.source.poll()?;
+            if values.len() != this.infos.len() {
+                return Err(Error(format!(
+                    "poll gave {} series, but there are {}",
+                    values.len(),
+                    this.infos.len()
+                )));
+            }
+            this.list.clear();
+            for (values, info) in values.iter().zip(&this.infos) {
+                if values.element_type() != info.element_type {
+                    return Err(Error::new("poll gave a series of the wrong element type"));
+                }
+                let (ptr, len) = parts(values);
+                this.list.push(api::Series {
+                    info: *info,
+                    values: ptr,
+                    len,
+                });
+            }
+            *series = api::Slice {
+                ptr: this.list.as_ptr(),
+                len: this.list.len(),
+            };
+            Ok(())
+        })
+    }
+}
+
+/// The description as the host sees it, borrowing from `spec`.
+fn series_info(spec: &SeriesSpec) -> Result<api::SeriesInfo> {
+    let borrow = |s: &str| Str {
+        ptr: s.as_ptr(),
+        len: s.len(),
+    };
+    let ty = spec.element_type;
+    let value = |v: Option<f64>| {
+        let v = v.unwrap_or(0.0);
+        Ok::<_, Error>(match ty {
+            ElementType::U32 => api::Value { u32: v as u32 },
+            ElementType::U64 => api::Value { u64: v as u64 },
+            ElementType::I32 => api::Value { i32: v as i32 },
+            ElementType::I64 => api::Value { i64: v as i64 },
+            ElementType::F32 => api::Value { f32: v as f32 },
+            ElementType::F64 => api::Value { f64: v },
+            other => return Err(unknown_type(other)),
+        })
+    };
+    Ok(api::SeriesInfo {
+        name: borrow(&spec.name),
+        label: borrow(&spec.label),
+        unit: borrow(&spec.unit),
+        element_type: ty,
+        has_min: spec.min.is_some().into(),
+        has_max: spec.max.is_some().into(),
+        min: value(spec.min)?,
+        max: value(spec.max)?,
+    })
+}
+
+fn parts(values: &Values) -> (*const c_void, usize) {
+    fn of<T>(v: &[T]) -> (*const c_void, usize) {
+        (v.as_ptr().cast(), v.len())
+    }
+    match values {
+        Values::U32(v) => of(v),
+        Values::U64(v) => of(v),
+        Values::I32(v) => of(v),
+        Values::I64(v) => of(v),
+        Values::F32(v) => of(v),
+        Values::F64(v) => of(v),
+    }
+}
+
 // ----------------------------------------------------------------------- helpers
+
+/// # Safety
+/// `raw` must be null or valid for reads, as the interface requires, for `'a`.
+unsafe fn instance_config<'a>(raw: *const api::InstanceConfig) -> Result<InstanceConfig<'a>> {
+    // SAFETY: guaranteed by the caller.
+    unsafe {
+        let raw = raw
+            .as_ref()
+            .ok_or_else(|| Error::new("set_config: null config"))?;
+        let series = array(raw.series.ptr, raw.series.len)?
+            .iter()
+            .map(|info| series_desc(info))
+            .collect::<Result<Vec<_>>>()?;
+        Ok(InstanceConfig {
+            yaml: text(raw.yaml)?,
+            base_dir: PathBuf::from(text(raw.base_dir)?),
+            width: raw.width,
+            height: raw.height,
+            update_interval_ms: raw.update_interval_ms,
+            series,
+        })
+    }
+}
+
+/// Free an instance.
+///
+/// # Safety
+/// `instance` must be null or the pointer from a `Box<T>`, not used again.
+unsafe fn destroy<T>(instance: *mut api::Instance) {
+    if instance.is_null() {
+        return;
+    }
+    // SAFETY: guaranteed by the caller.
+    let boxed = unsafe { Box::from_raw(instance.cast::<T>()) };
+    // There is no way to report a failure from here.
+    let _ = catch_unwind(AssertUnwindSafe(move || drop(boxed)));
+}
 
 /// Run `f`, turning its error or panic into a status and a message.
 ///
@@ -201,7 +416,7 @@ unsafe fn write_error(error: *mut api::ErrorBuffer, message: &str) {
 }
 
 /// # Safety
-/// `instance` must be null or a live pointer from `init::<P>`.
+/// `instance` must be null or a live pointer to a `P` from `init`.
 unsafe fn plugin<'a, P>(instance: *mut api::Instance) -> Result<&'a mut P> {
     // SAFETY: guaranteed by the caller; calls for one instance never overlap.
     unsafe { instance.cast::<P>().as_mut() }.ok_or_else(|| Error::new("null instance"))
@@ -232,7 +447,7 @@ fn unknown_type(t: ElementType) -> Error {
 
 /// # Safety
 /// `info` must come from the host, with `min` and `max` set as its flags say.
-unsafe fn series_desc(info: &api::SeriesInfo) -> Result<SeriesDesc> {
+pub(crate) unsafe fn series_desc(info: &api::SeriesInfo) -> Result<SeriesDesc> {
     let ty = info.element_type;
     // SAFETY (the union reads): the element type names the field in use.
     let number = |v: api::Value| unsafe {
@@ -257,7 +472,7 @@ unsafe fn series_desc(info: &api::SeriesInfo) -> Result<SeriesDesc> {
 
 /// # Safety
 /// `s.values` must hold `s.len` aligned values of its element type for `'a`.
-unsafe fn values<'a>(s: &api::Series) -> Result<Values<'a>> {
+pub(crate) unsafe fn values<'a>(s: &api::Series) -> Result<Values<'a>> {
     let (p, n): (*const c_void, usize) = (s.values, s.len);
     // SAFETY: guaranteed by the caller.
     unsafe {

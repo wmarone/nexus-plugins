@@ -7,6 +7,7 @@ Plugins for `nexus-cli`, built against the C ABI in
 |---|---|---|---|
 | `winbuttons` | `winbuttons` | button | Windows-styled push button that runs a program |
 | `histogram` | `histogram` | visual | One data series over time, as bars or a smooth area |
+| `cpu-load` | `cpu-load` | data source | Processor load, in all and for each processor |
 | `winscroll` | `winscroll` | scroll bar | Windows-styled horizontal scroll bar (no effect outside itself yet) |
 | `common` | | library | Shared ABI glue, drawing and config parsing. All `unsafe` code is here |
 
@@ -23,15 +24,21 @@ For Windows, from Linux or WSL:
 cargo xwin build --release --target x86_64-pc-windows-msvc
 ```
 
-Copy the libraries (`winbuttons.dll`, `histogram.dll`, `winscroll.dll`, or
-`lib*.so` on Linux) into the `plugins` folder next to the executable.
+Copy the libraries (`winbuttons.dll`, `histogram.dll`, `winscroll.dll`,
+`cpu_load.dll`, or `lib*.so` on Linux) into the `plugins` folder next to the
+executable.
 
 ## Configuration
 
 Each block below goes in the instance's `config` key. Unknown keys are errors.
-Colors are `"#RRGGBB"` or `"#RGB"`. All three plugins draw 10 to 48 px tall.
+Colors are `"#RRGGBB"` or `"#RGB"`. The three that draw can be 10 to 48 px
+tall.
 
 ```yaml
+sources:
+  cpu:
+    plugin: cpu-load
+    update-interval: 1
 screens:
   main:
     sections:
@@ -49,7 +56,7 @@ screens:
       - name: cpu
         width: 240
         plugin: histogram
-        source: cpu.total   # needs a data source named `cpu`
+        source: cpu.total
         config:
           style: smooth
 ```
@@ -94,6 +101,20 @@ Each end of the scale comes from the config, else from the series description,
 else from the visible data (the bottom is zero unless the data goes below it).
 Values off the scale are clamped. NaN and infinity leave a hole.
 
+### cpu-load
+
+No settings. How often it samples is the source's `update-interval`.
+
+| Series | Meaning |
+|---|---|
+| `total` | All processors together |
+| `core0`, `core1`, ... | Each logical processor |
+
+Values are percentages from 0 to 100, as `f32`, and the newest 640 are kept.
+Each sample covers the time since the one before, so the first appears one
+interval after startup. It reads the performance counter `% Processor Time` on
+Windows, which can differ from Task Manager's figure, and `/proc/stat` on Linux.
+
 ### winscroll
 
 Width 64 to 640 px.
@@ -111,7 +132,8 @@ position is held in the instance only: it drives nothing and resets on restart.
 
 ## Adding a plugin
 
-Add a `cdylib` crate, implement `nexus_plugin_common::Plugin`, and call
-`export_plugin!`. Tests can drive it through the C ABI with
-`nexus_plugin_common::testing::Harness` (feature `testing`). Data sources are
-not covered yet: the glue has no `get_series` or `poll`.
+Add a `cdylib` crate. For a button, scroll bar or visual, implement
+`nexus_plugin_common::Plugin` and call `export_plugin!`; for a data source,
+implement `Source` and call `export_source!`. Tests can drive either through the
+C ABI with `Harness` or `SourceHarness` in `nexus_plugin_common::testing`
+(feature `testing`).

@@ -1,7 +1,9 @@
-//! What every plugin in this workspace shares: a safe [`Plugin`] trait, the C
-//! ABI glue behind it, config parsing and a small drawing surface.
+//! What every plugin in this workspace shares: safe [`Plugin`] and [`Source`]
+//! traits, the C ABI glue behind them, config parsing and a small drawing
+//! surface.
 //!
-//! A plugin library implements [`Plugin`] and calls [`export_plugin!`]. All
+//! A plugin library implements [`Plugin`] and calls [`export_plugin!`], or for
+//! a data source implements [`Source`] and calls [`export_source!`]. The ABI's
 //! `unsafe` code lives in this crate.
 
 mod config;
@@ -16,7 +18,7 @@ use std::path::PathBuf;
 
 pub use config::{Color, parse_config};
 pub use draw::{Surface, inset, lerp};
-pub use ffi::{str_ref, vtable};
+pub use ffi::{source_vtable, str_ref, vtable};
 pub use host::{HostHandle, TextSpec};
 pub use nexus_plugin_api as api;
 pub use nexus_plugin_api::{ElementType, PluginKind, Rect, Rgb, TouchPhase};
@@ -100,6 +102,17 @@ pub enum Values<'a> {
 }
 
 impl Values<'_> {
+    pub fn element_type(&self) -> ElementType {
+        match self {
+            Values::U32(_) => ElementType::U32,
+            Values::U64(_) => ElementType::U64,
+            Values::I32(_) => ElementType::I32,
+            Values::I64(_) => ElementType::I64,
+            Values::F32(_) => ElementType::F32,
+            Values::F64(_) => ElementType::F64,
+        }
+    }
+
     pub fn len(&self) -> usize {
         match self {
             Values::U32(v) => v.len(),
@@ -167,17 +180,82 @@ pub trait Plugin: Sized {
     fn render(&mut self, series: &[Values<'_>]) -> Result<Frame<'_>>;
 }
 
+/// A series a [`Source`] supplies.
+#[derive(Debug, Clone, PartialEq)]
+pub struct SeriesSpec {
+    /// `total` in `cpu.total`. Unique within its source.
+    pub name: String,
+    /// For people.
+    pub label: String,
+    /// May be empty.
+    pub unit: String,
+    pub element_type: ElementType,
+    /// The least and greatest values, where the data has such limits.
+    pub min: Option<f64>,
+    pub max: Option<f64>,
+}
+
+/// A data source. As for [`Plugin`], the methods are the host's calls, all on
+/// one thread, and a panic in any of them is caught.
+pub trait Source: Sized {
+    /// What `plugin:` names in the app config.
+    const NAME: &'static str;
+    /// The default `config` block, as YAML.
+    const DEFAULT_CONFIG: &'static str;
+
+    fn init(host: HostHandle) -> Result<Self>;
+
+    fn set_config(&mut self, config: &InstanceConfig) -> Result<()>;
+
+    /// The series supplied. Asked once, after `set_config`.
+    fn series(&self) -> Vec<SeriesSpec>;
+
+    fn start(&mut self) -> Result<()> {
+        Ok(())
+    }
+
+    /// The whole of every series, oldest values first, in the order of
+    /// [`Source::series`] and with its element types.
+    fn poll(&mut self) -> Result<Vec<Values<'_>>>;
+}
+
 /// Export `$plugin` as this library's only plugin.
 #[macro_export]
 macro_rules! export_plugin {
     ($plugin:ty) => {
+        $crate::export_library!(
+            <$plugin as $crate::Plugin>::NAME,
+            <$plugin as $crate::Plugin>::KIND,
+            $crate::vtable::<$plugin>()
+        );
+    };
+}
+
+/// Export `$source` as this library's only plugin.
+#[macro_export]
+macro_rules! export_source {
+    ($source:ty) => {
+        $crate::export_library!(
+            <$source as $crate::Source>::NAME,
+            $crate::PluginKind::DATA_SOURCE,
+            $crate::source_vtable::<$source>()
+        );
+    };
+}
+
+/// The two functions a library exports, offering one plugin. Used by
+/// [`export_plugin!`] and [`export_source!`].
+#[doc(hidden)]
+#[macro_export]
+macro_rules! export_library {
+    ($name:expr, $kind:expr, $vtable:expr) => {
         const _: () = {
             use $crate::api::{PluginDescriptor, PluginVTable, Slice, Version, Versions};
 
-            static VTABLE: PluginVTable = $crate::vtable::<$plugin>();
+            static VTABLE: PluginVTable = $vtable;
             static PLUGINS: [PluginDescriptor; 1] = [PluginDescriptor {
-                name: $crate::str_ref(<$plugin as $crate::Plugin>::NAME),
-                kind: <$plugin as $crate::Plugin>::KIND,
+                name: $crate::str_ref($name),
+                kind: $kind,
                 vtable: &VTABLE,
             }];
 

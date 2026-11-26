@@ -1,0 +1,18 @@
+[package]
+name = "cpu-load"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+# cdylib is the plugin the host loads; rlib lets cargo test link it.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+nexus-plugin-common.workspace = true
+serde.workspace = true
+
+[target."cfg(windows)".dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_System_Performance"] }
+
+[dev-dependencies]
+nexus-plugin-common = { workspace = true, features = ["testing"] }
